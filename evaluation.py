@@ -1,19 +1,8 @@
-"""Step 6 - character-level precision/recall/F1, hit-rate and MRR scoring
-against LegalBench-RAG's character-offset ground truth."""
-
 from config import TOP_K, MIN_HIT_OVERLAP_FRAC
-
-
-# retrieved chunks and ground-truth snippets as sets of character positions
-# (per document) and score the actual overlap in characters, not just
-# whether a chunk happened to touch a span at all. This matters because a
-# chunk that overlaps 3 characters of a 400-character ground-truth span and
-# a chunk that overlaps all 400 are very different retrievals, and chunk-
-# level hit/miss scoring can't tell them apart.
+import logging
+logger = logging.getLogger(__name__)
 
 def merge_intervals(intervals):
-    """intervals: list of (start, end) tuples, same document. Returns them
-    sorted and merged so overlapping/adjacent ranges don't get double-counted."""
     if not intervals:
         return []
     intervals = sorted(intervals)
@@ -26,16 +15,10 @@ def merge_intervals(intervals):
             merged.append((s, e))
     return merged
 
-
 def interval_set_len(intervals):
-    """Total character count covered by a list of (already merged, but works
-    either way since it just sums) non-overlapping intervals."""
     return sum(e - s for s, e in intervals)
 
-
 def intersect_intervals(a, b):
-    """a, b: merged, sorted (start, end) interval lists. Returns their
-    overlapping regions as a new interval list."""
     i, j, out = 0, 0, []
     while i < len(a) and j < len(b):
         s, e = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
@@ -47,10 +30,7 @@ def intersect_intervals(a, b):
             j += 1
     return out
 
-
 def _merged_intervals_by_file(items):
-    """items: list of {"file_path","start","end"} (chunks or gt spans).
-    Returns {file_path: merged interval list}."""
     by_file = {}
     for it in items:
         by_file.setdefault(it["file_path"], []).append((it["start"], it["end"]))
@@ -66,16 +46,6 @@ def chunk_is_hit(chunk, gt_by_file, min_frac=MIN_HIT_OVERLAP_FRAC):
     return overlap >= min_frac * best_possible
 
 def evaluate_query(retrieved_chunks, ground_truth_spans, k=TOP_K):
-    """retrieved_chunks: top-k chunks for one query, already ranked.
-    ground_truth_spans: list of {"file_path","start","end"} — every snippet
-    the benchmark marks as relevant for this query.
-
-    Precision/recall/F1 are computed on character overlap (unioned across
-    chunks/spans within a document, so overlapping chunks don't inflate the
-    count). hit_rate/mrr stay rank-based (did/when did we retrieve *any*
-    overlapping character) since those are inherently about ranking, not
-    overlap magnitude.
-    """
     top_k = retrieved_chunks[:k]
 
     retrieved_by_file = _merged_intervals_by_file(top_k)
@@ -94,12 +64,10 @@ def evaluate_query(retrieved_chunks, ground_truth_spans, k=TOP_K):
     char_f1 = (2 * char_precision * char_recall / (char_precision + char_recall)
                if (char_precision + char_recall) else 0.0)
 
-    # Rank-based metrics: a chunk "hits" if it has ANY character overlap
-    # with the ground truth in its own document.
     hits = [chunk_is_hit(c, gt_by_file) for c in top_k]
     hit_rate = 1.0 if any(hits) else 0.0
     mrr = next((1 / (i + 1) for i, h in enumerate(hits) if h), 0.0)
-    top1_hit_rate = 1.0 if hits and hits[0] else 0.0   # NEW: rank-1 chunk overlaps ground truth
+    top1_hit_rate = 1.0 if hits and hits[0] else 0.0   
 
     return {
         "char_precision@k": round(char_precision, 4),

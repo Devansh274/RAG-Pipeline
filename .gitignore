@@ -14,3 +14,5 @@ venv/
 
 # IDE files
 .vscode/
+
+logs/

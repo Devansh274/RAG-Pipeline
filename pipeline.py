@@ -1,5 +1,5 @@
-"""The orchestrator: run() wires every step together
-(load -> chunk -> embed/index -> retrieve -> rerank -> evaluate -> summarize)."""
+import logging
+logger = logging.getLogger(__name__)
 
 from config import (
     ANSWER_PREVIEW_CHARS,
@@ -7,6 +7,7 @@ from config import (
     CHUNKING_SCHEME,
     CORPUS_ROOT,
     FIXED_DOCUMENT_SUBDIR,
+    MAX_CONSECUTIVE_QUERY_FAILURES,
     MAX_DOCUMENTS,
     METADATA_METHOD,
     METADATA_QUERY_SEPARATOR,
@@ -22,8 +23,7 @@ from config import (
 )
 from data_loader import list_first_n_documents, load_benchmark, load_benchmark_fixed_docs
 from chunking import _structure_boundaries, chunk_documents, fixed_chunk, structure_chunk
-from sanity_checks import spot_check_offsets
-from embeddings import ProviderEmbeddings, _embed_queries_raw
+from embeddings import ProviderEmbeddings, _check_vectors, _embed_queries_raw
 from sanity_checks import spot_check_offsets, check_chunk_overlaps
 from retrieval import (
     DocumentMetadataIndex,
@@ -55,47 +55,52 @@ def run():
         documents, selected_queries = load_benchmark(
         BENCHMARK_PATH, CORPUS_ROOT, MAX_DOCUMENTS, NUM_QUERIES
     )
-    print(f"Loaded {len(documents)} document(s), {len(selected_queries)} quer{'y' if len(selected_queries) == 1 else 'ies'}.")
+    if not documents or not selected_queries:
+        raise RuntimeError(f"Nothing to evaluate: {len(documents)} documents, "
+                           f"{len(selected_queries)} queries. Check MAX_DOCUMENTS and the data paths.")
+    logger.info("Loaded %d document(s), %d quer%s.", len(documents), len(selected_queries),
+                "y" if len(selected_queries) == 1 else "ies")
     for fp in documents:
-        print(f"  - {fp}")
+        logger.debug("  - %s", fp)
 
     chunk_fn = {"fixed": fixed_chunk, "structure": structure_chunk}[CHUNKING_SCHEME]
     chunks_by_doc = chunk_documents(documents, chunk_fn)
     pct, _ = spot_check_offsets(chunks_by_doc, documents)
-    assert pct >= 90, f"Offset spot-check below the 90% success criterion: {pct:.1f}%"
+    if pct < 90:
+        raise RuntimeError(f"Offset spot-check below the 90% success criterion: {pct:.1f}%")
     check_chunk_overlaps(chunks_by_doc)
+    logger.info("Chunked %d document(s) into %d chunks (%s chunking).", len(chunks_by_doc),
+                sum(len(c) for c in chunks_by_doc.values()), CHUNKING_SCHEME)
     for fp, chunks in chunks_by_doc.items():
-        print(f"  {fp}: {len(chunks)} chunks ({CHUNKING_SCHEME} chunking)")
+        logger.debug("%s: %d chunks (%s chunking)", fp, len(chunks), CHUNKING_SCHEME)
         if CHUNKING_SCHEME == "structure":
             struct_boundaries, method = _structure_boundaries(documents[fp])
             n_boundaries = max(0, len(struct_boundaries) - 2)
-            print(f"    {n_boundaries} structural boundaries detected (method: {method})")
+            logger.debug("  %d structural boundaries detected (method: %s)", n_boundaries, method)
             if method == "none (fixed-size fallback)":
-                print("    [warn] No headings, blank-line paragraphs, line breaks, or sentence "
-                      "punctuation patterns were found in this document at all — it's being "
-                      "split with the fixed-size fallback inside structure_chunk. Inspect the "
-                      "raw extracted text for this file; this is the one case where 'structure' "
-                      "chunking is genuinely no better than 'fixed'.")
+                logger.warning("%s: no headings, blank-line paragraphs, line breaks, or sentence "
+                               "punctuation patterns were found -- it is being split with the "
+                               "fixed-size fallback inside structure_chunk. Inspect the raw "
+                               "extracted text; here 'structure' chunking is no better than 'fixed'.", fp)
 
-    # Stage-1 setup (once per run, shared by all models): split every query
-    # into (hint, question) and index the documents' file name + header.
     all_query_texts = [q["query"] for q in selected_queries]
     parsed_queries = [split_query(t) for t in all_query_texts]
     meta_index = DocumentMetadataIndex(documents) if METADATA_RETRIEVAL_ENABLED else None
     if METADATA_RETRIEVAL_ENABLED:
         n_with_hint = sum(1 for h, _ in parsed_queries if h)
-        print(f"\nTwo-stage retrieval ON (metadata method: {METADATA_METHOD}, "
-              f"top {METADATA_TOP_DOCS} docs). {n_with_hint}/{len(parsed_queries)} queries "
-              f"have a '{METADATA_QUERY_SEPARATOR}' hint; the rest search all documents.")
+        logger.info("Two-stage retrieval ON (metadata method: %s, top %d docs). %d/%d queries "
+                    "have a '%s' hint; the rest search all documents.", METADATA_METHOD,
+                    METADATA_TOP_DOCS, n_with_hint, len(parsed_queries), METADATA_QUERY_SEPARATOR)
     else:
-        print("\nTwo-stage retrieval OFF (full query, whole corpus).")
+        logger.info("Two-stage retrieval OFF (full query, whole corpus).")
 
     summary = {}
+    failed_models = []
 
     for model_cfg in MODELS:
         provider, model_name = model_cfg["provider"], model_cfg["name"]
         label = f"{provider}/{model_name}"
-        print(f"\n{'=' * 60}\n{label}\n{'=' * 60}")
+        logger.info("=" * 20 + " %s " + "=" * 20, label)
 
         try:
             if USE_CHROMA:
@@ -110,24 +115,18 @@ def run():
             rerank_failures = 0
             char_totals = {"overlap_chars": 0, "retrieved_chars": 0, "gt_chars": 0}
             char_totals_rerank = dict.fromkeys(char_totals, 0)
-            doc_recalls, subset_sizes = [], []   # stage-1 diagnostics
+            doc_recalls, subset_sizes = [], []   
 
-            # Embed every selected query once, up front, in a handful of
-            # batched calls (see _embed_queries_raw) rather than one API
-            # call per query inside the loop below.
-            #
-            # query_texts are the full original queries (used for display and
-            # the LLM reranker). The vectors used for chunk similarity come
-            # from the QUESTION part only when two-stage retrieval is on.
             query_texts = all_query_texts
             sim_texts = ([q for _, q in parsed_queries]
                          if METADATA_RETRIEVAL_ENABLED else query_texts)
             n_batches = (len(sim_texts) + 89) // 90
-            print(f"  Embedding {len(sim_texts)} quer{'y' if len(sim_texts) == 1 else 'ies'} "
-                  f"in {n_batches} batch call(s)...")
-            query_vectors = _embed_queries_raw(provider, model_name, sim_texts)
+            logger.info("Embedding %d quer%s in %d batch call(s)...", len(sim_texts),
+                        "y" if len(sim_texts) == 1 else "ies", n_batches)
+            query_vectors = _check_vectors(
+                _embed_queries_raw(provider, model_name, sim_texts), len(sim_texts), "query embedding")
 
-            # Stage 1: choose the candidate document subset for every query.
+
             if METADATA_RETRIEVAL_ENABLED:
                 hint_vecs = {}
                 if METADATA_METHOD in ("embedding", "hybrid"):
@@ -142,76 +141,80 @@ def run():
             else:
                 subsets = [(list(documents), None)] * len(query_texts)
 
+            consecutive_failures = 0
+            failed_queries = []
+            rerank_successes = 0
+
             for qi, q in enumerate(selected_queries):
                 gt_spans = q["spans"]
-                # Stage 1 result for this query: the candidate document subset.
                 subset_docs, subset_note = subsets[qi]
                 subset_set = set(subset_docs)
                 gt_docs = {s["file_path"] for s in gt_spans}
                 missed_docs = gt_docs - subset_set
-                doc_recalls.append(1 - len(missed_docs) / len(gt_docs))
-                subset_sizes.append(len(subset_docs))
                 total_candidates = sum(len(chunks_by_doc[fp]) for fp in subset_docs)
 
-                # Stage 2: plain top-k similarity search via the vector store,
-                # scoped to the stage-1 subset, using the query vector embedded
-                # above (the question part, when two-stage is on). Asking for
-                # all candidates in the subset (not just TOP_K) gives us the
-                # full ranking for the diagnostics below at no extra embedding
-                # cost -- it's the same query vector, just a bigger k.
-                subset_filter = (None if len(subset_docs) == len(documents) else
-                                 (lambda doc, _refs=subset_set: doc.metadata["file_path"] in _refs))
-                if USE_CHROMA:
-                    ranked = chroma_search(
-                    vector_store, query_vectors[qi], total_candidates,
-                    None if len(subset_docs) == len(documents) else subset_docs)
-                else:
-                    ranked = vector_store.similarity_search_with_score_by_vector(
-                    query_vectors[qi].tolist(),
-                    k=total_candidates,
-                    filter=subset_filter,
-                )
-                full_order_chunks = [_doc_to_chunk(doc) for doc, _ in ranked]
-                full_order_scores = [score for _, score in ranked]
-                retrieved = full_order_chunks[:TOP_K]
+                try:
+                    subset_filter = (None if len(subset_docs) == len(documents) else
+                                     (lambda doc, _refs=subset_set: doc.metadata["file_path"] in _refs))
+                    if USE_CHROMA:
+                        ranked = chroma_search(
+                        vector_store, query_vectors[qi], total_candidates,
+                        None if len(subset_docs) == len(documents) else subset_docs)
+                    else:
+                        ranked = vector_store.similarity_search_with_score_by_vector(
+                        query_vectors[qi].tolist(),
+                        k=total_candidates,
+                        filter=subset_filter,
+                    )
+                    full_order_chunks = [_doc_to_chunk(doc) for doc, _ in ranked]
+                    full_order_scores = [score for _, score in ranked]
+                    retrieved = full_order_chunks[:TOP_K]
 
-                # Diagnostic: rank of the first chunk (in the FULL ranking, not
-                # just top-k) that overlaps the ground truth at all. Distinguishes
-                # "the answer chunk exists but ranked below top-k" (a retrieval/
-                # ranking issue) from "no chunk in the pool overlaps the ground
-                # truth at all" (a chunking issue — the answer got cut apart or
-                # was never captured as a coherent chunk to begin with).
-                gt_by_file_full = _merged_intervals_by_file(gt_spans)
-                first_hit_rank = None
-                for rank, c in enumerate(full_order_chunks, start=1):
-                    if chunk_is_hit(c, gt_by_file_full):
-                        first_hit_rank = rank
-                        break
+                    gt_by_file_full = _merged_intervals_by_file(gt_spans)
+                    first_hit_rank = None
+                    for rank, c in enumerate(full_order_chunks, start=1):
+                        if chunk_is_hit(c, gt_by_file_full):
+                            first_hit_rank = rank
+                            break
 
-                metrics = evaluate_query(retrieved, gt_spans, k=TOP_K)
-                for m in all_metrics:
-                    all_metrics[m].append(metrics[m])
-                for key in char_totals:
-                    char_totals[key] += metrics[key]
+                    metrics = evaluate_query(retrieved, gt_spans, k=TOP_K)
+                    for m in all_metrics:
+                        all_metrics[m].append(metrics[m])
+                    for key in char_totals:
+                        char_totals[key] += metrics[key]
+                except Exception as e:
+                    failed_queries.append(qi)
+                    consecutive_failures += 1
+                    logger.error("Query %d/%d failed (%s: %s): %.80s", qi + 1, len(selected_queries),
+                                 type(e).__name__, e, query_texts[qi])
+                    logger.debug("Traceback for query %d", qi + 1, exc_info=True)
+                    if consecutive_failures >= MAX_CONSECUTIVE_QUERY_FAILURES:
+                        raise RuntimeError(
+                            f"{consecutive_failures} consecutive query failures; aborting {label}. "
+                            f"Last error: {e}") from e
+                    continue
+                consecutive_failures = 0
+                doc_recalls.append(1 - len(missed_docs) / len(gt_docs))
+                subset_sizes.append(len(subset_docs))
 
-                # Second stage: hand the top RERANK_CANDIDATE_POOL cosine hits to
-                # the LLM, re-sort by its relevance judgment, take the new top-k,
-                # and score that the same way. If the LLM call itself fails (bad
-                # key, rate limit exhausted, network) we fall back to the cosine
-                # metrics for this one query rather than crashing the whole run
-                # or silently dropping the query from the reranked average.
                 reranked_retrieved, metrics_rerank = None, None
                 if RERANK_ENABLED:
                     candidate_pool = full_order_chunks[:RERANK_CANDIDATE_POOL]
                     try:
-                        reranked_chunks, _rerank_scores = llm_rerank(query_texts[qi], candidate_pool)
+                        reranked_chunks, _rerank_scores = llm_rerank(sim_texts[qi], candidate_pool)
                         reranked_retrieved = reranked_chunks[:TOP_K]
                         metrics_rerank = evaluate_query(reranked_retrieved, gt_spans, k=TOP_K)
+                        rerank_successes += 1
                     except Exception as e:
                         rerank_failures += 1
-                        print(f"    [rerank failed] {type(e).__name__}: {e} "
-                              f"-- using cosine-only metrics for this query's rerank average")
+                        logger.warning("Rerank failed for query %d (%s: %s); using cosine-only "
+                                       "metrics for it", qi + 1, type(e).__name__, e)
+                        logger.debug("Rerank traceback for query %d", qi + 1, exc_info=True)
                         reranked_retrieved, metrics_rerank = retrieved, metrics
+                        if rerank_successes == 0 and rerank_failures >= MAX_CONSECUTIVE_QUERY_FAILURES:
+                            raise RuntimeError(
+                                f"Reranker failed on the first {rerank_failures} queries; check "
+                                f"RERANK_PROVIDER, RERANK_MODEL and the API key.") from e
                     for m in all_metrics_rerank:
                         all_metrics_rerank[m].append(metrics_rerank[m])
                     for key in char_totals_rerank:
@@ -273,6 +276,13 @@ def run():
                 else:
                     print(f"  Metrics: {metrics}")
 
+            if failed_queries:
+                logger.warning("%s: %d of %d queries failed and are excluded from the averages "
+                               "(first indices: %s)", label, len(failed_queries),
+                               len(selected_queries), failed_queries[:20])
+            if not all_metrics["hit_rate"]:
+                raise RuntimeError(f"{label}: every query failed")
+
             avg = {m: round(sum(v) / len(v), 3) for m, v in all_metrics.items()}
             avg.update(micro_prf(**char_totals)) 
             doc_stats = {
@@ -290,20 +300,21 @@ def run():
                 rerank_label = f"{label} + LLM rerank"
                 print(f"  --- {rerank_label} averages over {len(all_metrics_rerank['hit_rate'])} queries: {avg_rerank} ---")
                 if rerank_failures:
-                    print(f"  [note] {rerank_failures} of {len(selected_queries)} quer"
-                          f"{'y' if rerank_failures == 1 else 'ies'} fell back to cosine-only "
-                          f"metrics above (the LLM rerank call failed).")
+                    logger.warning("%d of %d queries fell back to cosine-only metrics in the "
+                                   "reranked row above (the rerank call failed).",
+                                   rerank_failures, len(selected_queries))
                 summary[rerank_label] = {**avg_rerank, **doc_stats}
 
         except Exception as e:
-            # Don't let one provider's failure (bad/expired key, no credits,
-            # rate limit, network issue, etc.) take down the whole comparison
-            # — report it and move on to the next model.
-            print(f"\n  [SKIPPED] {label} failed: {type(e).__name__}: {e}")
+            logger.error("[SKIPPED] %s failed: %s: %s", label, type(e).__name__, e)
+            logger.debug("Traceback for %s", label, exc_info=True)
+            failed_models.append(label)
             continue
         
     ws = sum(1 for cs in chunks_by_doc.values() for c in cs if not c["text"].strip())
-    print(f"Whitespace-only chunks: {ws}")
+    logger.info("Whitespace-only chunks: %d", ws)
+    if failed_models:
+        logger.error("Models that did not complete: %s", failed_models)
     print(f"\n{'=' * 60}\nSUMMARY (avg over all {len(selected_queries)} queries)\n{'=' * 60}")
     print(f"{'model':56s} {'char_prec@k':>11s} {'char_rec@k':>11s} {'char_f1@k':>10s} "
           f"{'hit_rate':>9s} {'mrr':>6s} {'top1_hit':>9s} {'doc_rec':>8s} {'avg_docs':>9s}"
