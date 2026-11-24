@@ -4,7 +4,7 @@ BENCHMARK_PATH = Path("data/benchmarks/cuad.json")
 CORPUS_ROOT = Path("data/corpus")
 
 MAX_DOCUMENTS = 10
-NUM_QUERIES = 80
+NUM_QUERIES = 1
 
 LOG_LEVEL = "INFO"                  
 LOG_TO_FILE = True                  

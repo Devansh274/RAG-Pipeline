@@ -56,8 +56,10 @@ flowchart TD
 ```
 .
 ├── main.py             # entry point: loads .env and calls pipeline.run()
+├── api.py              # FastAPI app: GET /search
 ├── pipeline.py         # run(): wires all steps together
 ├── config.py           # every tunable setting (edit this, nothing else)
+├── logging_setup.py    # console and timestamped file logging configuration
 ├── data_loader.py      # step 1: benchmark and document loading
 ├── chunking.py         # step 2: fixed-size and structure-aware chunking
 ├── sanity_checks.py    # offset verification
@@ -279,6 +281,64 @@ What you will see, in order:
 
 **Cost note.** Embedding cost depends on the number of **documents** (`MAX_DOCUMENTS`), not the number of queries. In fixed-subset mode every one of those documents is chunked and embedded, even if no selected query refers to it. After the first run the cache makes repeat runs nearly free.
 
+### Logging configuration
+
+Running `python main.py` initializes the logging system in `logging_setup.py`. The module
+configures one console handler and, unless disabled, one timestamped log file:
+
+| Destination | Default level | Format |
+|---|---|---|
+| Console (`stdout`) | `INFO` | `LEVEL    message` |
+| `logs/run_YYYYMMDD_HHMMSS.log` | `DEBUG` | `timestamp | LEVEL | module | message` |
+
+Log files are created automatically under `LOG_DIR` and are UTF-8 encoded. Each run gets a
+new file, so repeated runs do not overwrite earlier logs. `main.py` prints the active log file
+path at startup.
+
+Configure logging behavior in `config.py`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `LOG_LEVEL` | `"INFO"` | Minimum level written to the console: `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`. |
+| `LOG_TO_FILE` | `True` | `True` creates a run log; `False` keeps console-only output. |
+| `LOG_DIR` | `Path("logs")` | Folder for timestamped run logs. |
+
+The project uses Python's standard `logging` module. Modules emit messages through named
+loggers such as `main`, `pipeline`, `retrieval`, and `embeddings`. Tracebacks are retained in
+the run log for failures; interruptions and rerank failures are logged at warning level.
+Third-party HTTP, vector-store and provider libraries are set to `WARNING` to reduce noisy output.
+
+This setup is invoked by the evaluation entry point (`main.py`). It is not currently initialized
+by `api.py`; uvicorn/FastAPI's own logging remains in effect when using the retrieval API.
+
+---
+
+## Running the retrieval API
+
+Install the requirements and configure the embedding provider's API key as described above.
+The API uses the first entry in `MODELS` from `config.py`, the configured corpus and chunking
+settings, and the same persistent `chroma_db/` cache as the evaluation pipeline. On startup it
+loads and indexes the configured documents; the initial start can take time while chunks are
+embedded. Later starts reuse the cache. By default, `USE_FIXED_DOCUMENT_SUBSET` and
+`FIXED_DOCUMENT_SUBDIR` select up to `MAX_DOCUMENTS` files.
+
+Start the server from the project folder:
+
+```bash
+python -m uvicorn api:app --host 127.0.0.1 --port 8000
+```
+
+Search using the `q` parameter. `k` is optional and defaults to `TOP_K` (maximum 100):
+
+```text
+http://127.0.0.1:8000/search?q=confidentiality%20obligations&k=4
+```
+
+When metadata retrieval is enabled, queries may use the existing `document hint; question`
+format to shortlist documents; a query without the separator searches all configured documents.
+The response contains cosine-ranked chunks, scores, and each chunk's `file_path`, `start`, and
+`end` metadata. Interactive API docs are available at `http://127.0.0.1:8000/docs`.
+
 ---
 
 ## Configuration reference
@@ -312,6 +372,14 @@ All settings are in `config.py`. Defaults shown are the values shipped in that f
 | `METADATA_MIN_SCORE_RATIO` | `0.5` | BM25 only: drop documents below this fraction of the best score (`0` = off). |
 | `METADATA_HEADER_CHARS` | `1500` | Leading characters of each document used as its header. |
 | `METADATA_FILENAME_WEIGHT` | `3` | Weight of file-name tokens in BM25. |
+
+### Logging
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `LOG_LEVEL` | `"INFO"` | Minimum console log level. |
+| `LOG_TO_FILE` | `True` | Enable or disable timestamped run log files. |
+| `LOG_DIR` | `Path("logs")` | Directory containing run log files. |
 
 ---
 

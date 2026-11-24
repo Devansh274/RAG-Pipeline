@@ -8,3 +8,5 @@ cohere              # only if you use the "cohere" provider
 sentence-transformers  # only if you use the "local" provider
 anthropic           # only if RERANK_ENABLED and RERANK_PROVIDER = "anthropic"
 google-genai        # only if RERANK_ENABLED and RERANK_PROVIDER = "gemini"
+fastapi
+uvicorn
