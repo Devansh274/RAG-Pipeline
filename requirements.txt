@@ -1,5 +1,9 @@
 numpy
 python-dotenv
+pydantic>=2,<3
+pydantic-settings>=2,<3
+structlog>=24,<26
+rich>=13,<14
 chromadb
 langchain-core
 langchain-text-splitters

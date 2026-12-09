@@ -1,31 +1,12 @@
 import logging
 logger = logging.getLogger(__name__)
 
-from config import (
-    ANSWER_PREVIEW_CHARS,
-    BENCHMARK_PATH,
-    CHUNKING_SCHEME,
-    CORPUS_ROOT,
-    FIXED_DOCUMENT_SUBDIR,
-    MAX_CONSECUTIVE_QUERY_FAILURES,
-    MAX_DOCUMENTS,
-    METADATA_METHOD,
-    METADATA_QUERY_SEPARATOR,
-    METADATA_RETRIEVAL_ENABLED,
-    METADATA_TOP_DOCS,
-    MODELS,
-    NUM_QUERIES,
-    RERANK_CANDIDATE_POOL,
-    RERANK_ENABLED,
-    TOP_K,
-    USE_CHROMA,
-    USE_FIXED_DOCUMENT_SUBSET,
-)
-from data_loader import list_first_n_documents, load_benchmark, load_benchmark_fixed_docs
-from chunking import _structure_boundaries, chunk_documents, fixed_chunk, structure_chunk
-from embeddings import ProviderEmbeddings, _check_vectors, _embed_queries_raw
-from sanity_checks import spot_check_offsets, check_chunk_overlaps
-from retrieval import (
+from .config import settings
+from .data_loader import list_first_n_documents, load_benchmark, load_benchmark_fixed_docs
+from .chunking import _structure_boundaries, chunk_documents, fixed_chunk, structure_chunk
+from .embeddings import ProviderEmbeddings, _check_vectors, _embed_queries_raw
+from .sanity_checks import spot_check_offsets, check_chunk_overlaps
+from .retrieval import (
     DocumentMetadataIndex,
     _doc_to_chunk,
     build_chroma_collection,
@@ -33,8 +14,8 @@ from retrieval import (
     chroma_search,
     split_query,
 )
-from reranking import llm_rerank
-from evaluation import (
+from .reranking import llm_rerank
+from .evaluation import (
     _merged_intervals_by_file,
     chunk_is_hit,
     evaluate_query,
@@ -46,14 +27,16 @@ from evaluation import (
 
 
 def run():
-    if USE_FIXED_DOCUMENT_SUBSET:
-        doc_subset = list_first_n_documents(CORPUS_ROOT, FIXED_DOCUMENT_SUBDIR, MAX_DOCUMENTS)
+    if settings.use_fixed_document_subset:
+        doc_subset = list_first_n_documents(
+            settings.corpus_root, settings.fixed_document_subdir, settings.max_documents)
         documents, selected_queries = load_benchmark_fixed_docs(
-        BENCHMARK_PATH, CORPUS_ROOT, doc_subset, NUM_QUERIES
+        settings.benchmark_path, settings.corpus_root, doc_subset, settings.num_queries
     )
     else:
         documents, selected_queries = load_benchmark(
-        BENCHMARK_PATH, CORPUS_ROOT, MAX_DOCUMENTS, NUM_QUERIES
+        settings.benchmark_path, settings.corpus_root,
+        settings.max_documents, settings.num_queries
     )
     if not documents or not selected_queries:
         raise RuntimeError(f"Nothing to evaluate: {len(documents)} documents, "
@@ -63,17 +46,17 @@ def run():
     for fp in documents:
         logger.debug("  - %s", fp)
 
-    chunk_fn = {"fixed": fixed_chunk, "structure": structure_chunk}[CHUNKING_SCHEME]
+    chunk_fn = {"fixed": fixed_chunk, "structure": structure_chunk}[settings.chunking_scheme]
     chunks_by_doc = chunk_documents(documents, chunk_fn)
     pct, _ = spot_check_offsets(chunks_by_doc, documents)
     if pct < 90:
         raise RuntimeError(f"Offset spot-check below the 90% success criterion: {pct:.1f}%")
     check_chunk_overlaps(chunks_by_doc)
     logger.info("Chunked %d document(s) into %d chunks (%s chunking).", len(chunks_by_doc),
-                sum(len(c) for c in chunks_by_doc.values()), CHUNKING_SCHEME)
+                sum(len(c) for c in chunks_by_doc.values()), settings.chunking_scheme)
     for fp, chunks in chunks_by_doc.items():
-        logger.debug("%s: %d chunks (%s chunking)", fp, len(chunks), CHUNKING_SCHEME)
-        if CHUNKING_SCHEME == "structure":
+        logger.debug("%s: %d chunks (%s chunking)", fp, len(chunks), settings.chunking_scheme)
+        if settings.chunking_scheme == "structure":
             struct_boundaries, method = _structure_boundaries(documents[fp])
             n_boundaries = max(0, len(struct_boundaries) - 2)
             logger.debug("  %d structural boundaries detected (method: %s)", n_boundaries, method)
@@ -85,25 +68,28 @@ def run():
 
     all_query_texts = [q["query"] for q in selected_queries]
     parsed_queries = [split_query(t) for t in all_query_texts]
-    meta_index = DocumentMetadataIndex(documents) if METADATA_RETRIEVAL_ENABLED else None
-    if METADATA_RETRIEVAL_ENABLED:
+    meta_index = (
+        DocumentMetadataIndex(documents) if settings.metadata_retrieval_enabled else None
+    )
+    if settings.metadata_retrieval_enabled:
         n_with_hint = sum(1 for h, _ in parsed_queries if h)
         logger.info("Two-stage retrieval ON (metadata method: %s, top %d docs). %d/%d queries "
-                    "have a '%s' hint; the rest search all documents.", METADATA_METHOD,
-                    METADATA_TOP_DOCS, n_with_hint, len(parsed_queries), METADATA_QUERY_SEPARATOR)
+                    "have a '%s' hint; the rest search all documents.", settings.metadata_method,
+                    settings.metadata_top_docs, n_with_hint, len(parsed_queries),
+                    settings.metadata_query_separator)
     else:
         logger.info("Two-stage retrieval OFF (full query, whole corpus).")
 
     summary = {}
     failed_models = []
 
-    for model_cfg in MODELS:
-        provider, model_name = model_cfg["provider"], model_cfg["name"]
+    for model_cfg in settings.models:
+        provider, model_name = model_cfg.provider, model_cfg.name
         label = f"{provider}/{model_name}"
         logger.info("=" * 20 + " %s " + "=" * 20, label)
 
         try:
-            if USE_CHROMA:
+            if settings.use_chroma:
                 vector_store = build_chroma_collection(provider, model_name, chunks_by_doc)
             else:
                 embeddings_model = ProviderEmbeddings(provider, model_name)
@@ -111,7 +97,9 @@ def run():
 
             all_metrics = {"char_precision@k": [], "char_recall@k": [], "char_f1@k": [],
                            "hit_rate": [], "top1_hit_rate": [], "mrr": []}   # added top1_hit_rate
-            all_metrics_rerank = {m: [] for m in all_metrics} if RERANK_ENABLED else None
+            all_metrics_rerank = (
+                {m: [] for m in all_metrics} if settings.rerank_enabled else None
+            )
             rerank_failures = 0
             char_totals = {"overlap_chars": 0, "retrieved_chars": 0, "gt_chars": 0}
             char_totals_rerank = dict.fromkeys(char_totals, 0)
@@ -119,7 +107,7 @@ def run():
 
             query_texts = all_query_texts
             sim_texts = ([q for _, q in parsed_queries]
-                         if METADATA_RETRIEVAL_ENABLED else query_texts)
+                         if settings.metadata_retrieval_enabled else query_texts)
             n_batches = (len(sim_texts) + 89) // 90
             logger.info("Embedding %d quer%s in %d batch call(s)...", len(sim_texts),
                         "y" if len(sim_texts) == 1 else "ies", n_batches)
@@ -127,9 +115,9 @@ def run():
                 _embed_queries_raw(provider, model_name, sim_texts), len(sim_texts), "query embedding")
 
 
-            if METADATA_RETRIEVAL_ENABLED:
+            if settings.metadata_retrieval_enabled:
                 hint_vecs = {}
-                if METADATA_METHOD in ("embedding", "hybrid"):
+                if settings.metadata_method in ("embedding", "hybrid"):
                     meta_index.embed(provider, model_name)
                     hint_idx = [i for i, (h, _) in enumerate(parsed_queries) if h]
                     if hint_idx:
@@ -156,7 +144,7 @@ def run():
                 try:
                     subset_filter = (None if len(subset_docs) == len(documents) else
                                      (lambda doc, _refs=subset_set: doc.metadata["file_path"] in _refs))
-                    if USE_CHROMA:
+                    if settings.use_chroma:
                         ranked = chroma_search(
                         vector_store, query_vectors[qi], total_candidates,
                         None if len(subset_docs) == len(documents) else subset_docs)
@@ -168,7 +156,7 @@ def run():
                     )
                     full_order_chunks = [_doc_to_chunk(doc) for doc, _ in ranked]
                     full_order_scores = [score for _, score in ranked]
-                    retrieved = full_order_chunks[:TOP_K]
+                    retrieved = full_order_chunks[:settings.top_k]
 
                     gt_by_file_full = _merged_intervals_by_file(gt_spans)
                     first_hit_rank = None
@@ -177,7 +165,7 @@ def run():
                             first_hit_rank = rank
                             break
 
-                    metrics = evaluate_query(retrieved, gt_spans, k=TOP_K)
+                    metrics = evaluate_query(retrieved, gt_spans, k=settings.top_k)
                     for m in all_metrics:
                         all_metrics[m].append(metrics[m])
                     for key in char_totals:
@@ -188,7 +176,7 @@ def run():
                     logger.error("Query %d/%d failed (%s: %s): %.80s", qi + 1, len(selected_queries),
                                  type(e).__name__, e, query_texts[qi])
                     logger.debug("Traceback for query %d", qi + 1, exc_info=True)
-                    if consecutive_failures >= MAX_CONSECUTIVE_QUERY_FAILURES:
+                    if consecutive_failures >= settings.max_consecutive_query_failures:
                         raise RuntimeError(
                             f"{consecutive_failures} consecutive query failures; aborting {label}. "
                             f"Last error: {e}") from e
@@ -198,12 +186,13 @@ def run():
                 subset_sizes.append(len(subset_docs))
 
                 reranked_retrieved, metrics_rerank = None, None
-                if RERANK_ENABLED:
-                    candidate_pool = full_order_chunks[:RERANK_CANDIDATE_POOL]
+                if settings.rerank_enabled:
+                    candidate_pool = full_order_chunks[:settings.rerank_candidate_pool]
                     try:
                         reranked_chunks, _rerank_scores = llm_rerank(sim_texts[qi], candidate_pool)
-                        reranked_retrieved = reranked_chunks[:TOP_K]
-                        metrics_rerank = evaluate_query(reranked_retrieved, gt_spans, k=TOP_K)
+                        reranked_retrieved = reranked_chunks[:settings.top_k]
+                        metrics_rerank = evaluate_query(
+                            reranked_retrieved, gt_spans, k=settings.top_k)
                         rerank_successes += 1
                     except Exception as e:
                         rerank_failures += 1
@@ -211,7 +200,8 @@ def run():
                                        "metrics for it", qi + 1, type(e).__name__, e)
                         logger.debug("Rerank traceback for query %d", qi + 1, exc_info=True)
                         reranked_retrieved, metrics_rerank = retrieved, metrics
-                        if rerank_successes == 0 and rerank_failures >= MAX_CONSECUTIVE_QUERY_FAILURES:
+                        if (rerank_successes == 0
+                                and rerank_failures >= settings.max_consecutive_query_failures):
                             raise RuntimeError(
                                 f"Reranker failed on the first {rerank_failures} queries; check "
                                 f"RERANK_PROVIDER, RERANK_MODEL and the API key.") from e
@@ -223,11 +213,11 @@ def run():
                 gt_by_file = _merged_intervals_by_file(gt_spans)
 
                 print(f"\n  Query: {query_texts[qi]}")
-                if METADATA_RETRIEVAL_ENABLED:
+                if settings.metadata_retrieval_enabled:
                     hint_q, question_q = parsed_queries[qi]
-                    shown = (subset_docs if len(subset_docs) <= max(METADATA_TOP_DOCS, 1)
+                    shown = (subset_docs if len(subset_docs) <= max(settings.metadata_top_docs, 1)
                              else f"all {len(subset_docs)} documents")
-                    print(f"  Stage 1 (metadata/{METADATA_METHOD}) hint: {hint_q!r} -> "
+                    print(f"  Stage 1 (metadata/{settings.metadata_method}) hint: {hint_q!r} -> "
                           f"{len(subset_docs)}/{len(documents)} doc(s): {shown}")
                     if subset_note:
                         print(f"    [{subset_note}]")
@@ -247,30 +237,32 @@ def run():
                     print(f"  [diagnostic] NO chunk among all {len(full_order_chunks)} candidate "
                           f"chunks overlaps the ground truth at all — the answer text isn't "
                           f"captured by any generated chunk.")
-                elif first_hit_rank > TOP_K:
+                elif first_hit_rank > settings.top_k:
                     print(f"  [diagnostic] first semantic hit ranked #{first_hit_rank} of "
-                          f"{len(full_order_chunks)}; plain top_k={TOP_K} retrieval missed it.")
+                          f"{len(full_order_chunks)}; "
+                          f"plain top_k={settings.top_k} retrieval missed it.")
                 for rank, c in enumerate(retrieved, start=1):
                     c_gt = gt_by_file.get(c["file_path"], [])
                     c_overlap = interval_set_len(intersect_intervals(
                         merge_intervals([(c["start"], c["end"])]), c_gt))
-                    preview = c["text"][:ANSWER_PREVIEW_CHARS].replace("\n", " ").strip()
+                    preview = c["text"][:settings.answer_preview_chars].replace("\n", " ").strip()
                     print(f"    [{rank}] {c_overlap:4d} chars overlap  "
                           f"{c['file_path']} [{c['start']}:{c['end']}] score={full_order_scores[rank - 1]:.3f}")
                     print(f"         {preview}...")
 
-                if RERANK_ENABLED and reranked_retrieved is not None and reranked_retrieved is not retrieved:
+                if (settings.rerank_enabled and reranked_retrieved is not None
+                        and reranked_retrieved is not retrieved):
                     print(f"    -- after LLM rerank (pool of {len(candidate_pool)} cosine candidates) --")
                     for rank, c in enumerate(reranked_retrieved, start=1):
                         c_gt = gt_by_file.get(c["file_path"], [])
                         c_overlap = interval_set_len(intersect_intervals(
                             merge_intervals([(c["start"], c["end"])]), c_gt))
-                        preview = c["text"][:ANSWER_PREVIEW_CHARS].replace("\n", " ").strip()
+                        preview = c["text"][:settings.answer_preview_chars].replace("\n", " ").strip()
                         print(f"    [{rank}] {c_overlap:4d} chars overlap  "
                               f"{c['file_path']} [{c['start']}:{c['end']}]")
                         print(f"         {preview}...")
 
-                if RERANK_ENABLED:
+                if settings.rerank_enabled:
                     print(f"  Metrics (cosine only):   {metrics}")
                     print(f"  Metrics (+ LLM rerank):  {metrics_rerank}")
                 else:
@@ -294,7 +286,7 @@ def run():
                   f"(avg {doc_stats['avg_docs']} of {len(documents)} docs searched per query) ---")
             summary[label] = {**avg, **doc_stats}
 
-            if RERANK_ENABLED:
+            if settings.rerank_enabled:
                 avg_rerank = {m: round(sum(v) / len(v), 3) for m, v in all_metrics_rerank.items()}
                 avg_rerank.update(micro_prf(**char_totals_rerank))   
                 rerank_label = f"{label} + LLM rerank"

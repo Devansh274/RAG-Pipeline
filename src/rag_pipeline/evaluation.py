@@ -1,4 +1,4 @@
-from config import TOP_K, MIN_HIT_OVERLAP_FRAC
+from .config import settings
 import logging
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,7 @@ def _merged_intervals_by_file(items):
         by_file.setdefault(it["file_path"], []).append((it["start"], it["end"]))
     return {fp: merge_intervals(ivs) for fp, ivs in by_file.items()}
 
-def chunk_is_hit(chunk, gt_by_file, min_frac=MIN_HIT_OVERLAP_FRAC):
+def chunk_is_hit(chunk, gt_by_file, min_frac=settings.min_hit_overlap_frac):
     gt_ivs = gt_by_file.get(chunk["file_path"], [])
     overlap = interval_set_len(
         intersect_intervals([(chunk["start"], chunk["end"])], gt_ivs))
@@ -45,7 +45,7 @@ def chunk_is_hit(chunk, gt_by_file, min_frac=MIN_HIT_OVERLAP_FRAC):
     best_possible = min(chunk["end"] - chunk["start"], interval_set_len(gt_ivs))
     return overlap >= min_frac * best_possible
 
-def evaluate_query(retrieved_chunks, ground_truth_spans, k=TOP_K):
+def evaluate_query(retrieved_chunks, ground_truth_spans, k=settings.top_k):
     top_k = retrieved_chunks[:k]
 
     retrieved_by_file = _merged_intervals_by_file(top_k)

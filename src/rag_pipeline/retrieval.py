@@ -11,19 +11,8 @@ import numpy as np
 from langchain_core.documents import Document
 from langchain_core.vectorstores import InMemoryVectorStore
 
-from config import (
-    CHROMA_ADD_BATCH,
-    CHROMA_DIR,
-    CHROMA_REBUILD,
-    CHUNKING_SCHEME,
-    METADATA_FILENAME_WEIGHT,
-    METADATA_HEADER_CHARS,
-    METADATA_METHOD,
-    METADATA_MIN_SCORE_RATIO,
-    METADATA_QUERY_SEPARATOR,
-    METADATA_TOP_DOCS,
-)
-from embeddings import _check_vectors, _embed_chunks_raw
+from .config import settings
+from .embeddings import _check_vectors, _embed_chunks_raw
 
 
 _METADATA_STOPWORDS = {
@@ -33,7 +22,7 @@ _METADATA_STOPWORDS = {
 }
 
 
-def split_query(query, sep=METADATA_QUERY_SEPARATOR):
+def split_query(query, sep=settings.metadata_query_separator):
     hint, found, question = query.partition(sep)
     hint, question = hint.strip(), question.strip()
     if not found or not hint or not question:
@@ -81,9 +70,10 @@ class DocumentMetadataIndex:
         self.texts, tokens = [], []
         for fp in self.doc_ids:
             name = re.sub(r'[_\-]+', ' ', Path(fp).stem)
-            header = documents[fp][:METADATA_HEADER_CHARS]
+            header = documents[fp][:settings.metadata_header_chars]
             self.texts.append(f"{name}\n{header}")
-            tokens.append(_tokenize(name) * METADATA_FILENAME_WEIGHT + _tokenize(header))
+            tokens.append(
+                _tokenize(name) * settings.metadata_filename_weight + _tokenize(header))
         self.bm25 = _BM25(tokens)
         self.doc_vecs = None
 
@@ -96,8 +86,8 @@ class DocumentMetadataIndex:
         if hint is None:
             return all_docs, "no '<hint>;' prefix in query -> searched all documents"
 
-        method = METADATA_METHOD
-        top = max(1, min(METADATA_TOP_DOCS, len(all_docs)))
+        method = settings.metadata_method
+        top = max(1, min(settings.metadata_top_docs, len(all_docs)))
         use_bm25 = method in ("bm25", "hybrid")
         use_emb = method in ("embedding", "hybrid")
         if method not in ("bm25", "embedding", "hybrid"):
@@ -112,7 +102,10 @@ class DocumentMetadataIndex:
         if method == "bm25":
             order = np.argsort(-bm, kind="stable")
             best = bm[order[0]]
-            keep = [i for i in order[:top] if bm[i] >= METADATA_MIN_SCORE_RATIO * best]
+            keep = [
+                i for i in order[:top]
+                if bm[i] >= settings.metadata_min_score_ratio * best
+            ]
             return [self.doc_ids[i] for i in keep], None
 
         if self.doc_vecs is None or hint_vec is None:
@@ -151,7 +144,7 @@ def _doc_to_chunk(doc):
 
 def _chroma_collection_name(provider, model_name, all_chunks):
     h = hashlib.sha256()
-    h.update(f"{provider}|{model_name}|{CHUNKING_SCHEME}".encode())
+    h.update(f"{provider}|{model_name}|{settings.chunking_scheme}".encode())
     for c in all_chunks:
         h.update(f"{c['file_path']}|{c['start']}|{c['end']}|".encode())
         h.update(c["text"].encode("utf-8"))
@@ -162,11 +155,11 @@ def _chroma_collection_name(provider, model_name, all_chunks):
 def build_chroma_collection(provider, model_name, chunks_by_doc):
     all_chunks = [c for chunks in chunks_by_doc.values() for c in chunks]
     name = _chroma_collection_name(provider, model_name, all_chunks)
-    CHROMA_DIR.mkdir(parents=True, exist_ok=True)
+    settings.chroma_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-        if CHROMA_REBUILD:
+        client = chromadb.PersistentClient(path=str(settings.chroma_dir))
+        if settings.chroma_rebuild:
             try:
                 client.delete_collection(name)
             except Exception as e:
@@ -175,7 +168,7 @@ def build_chroma_collection(provider, model_name, chunks_by_doc):
             name=name, metadata={"hnsw:space": "cosine"})
     except Exception as e:
         raise RuntimeError(
-            f"Could not open Chroma at {CHROMA_DIR.resolve()}: {e}. If it was created by a "
+            f"Could not open Chroma at {settings.chroma_dir.resolve()}: {e}. If it was created by a "
             "different chromadb version, delete the folder and re-run.") from e
 
     ids = [f"{c['file_path']}|{c['start']}|{c['end']}" for c in all_chunks]
@@ -183,8 +176,8 @@ def build_chroma_collection(provider, model_name, chunks_by_doc):
     todo = [i for i, id_ in enumerate(ids) if id_ not in existing]
     logger.info("Chroma collection '%s': %d chunks stored, %d to embed.",
                 name, len(existing), len(todo))
-    for s in range(0, len(todo), CHROMA_ADD_BATCH):
-        part = todo[s:s + CHROMA_ADD_BATCH]
+    for s in range(0, len(todo), settings.chroma_add_batch):
+        part = todo[s:s + settings.chroma_add_batch]
 
         try:
             vecs = _check_vectors(
@@ -203,7 +196,11 @@ def build_chroma_collection(provider, model_name, chunks_by_doc):
                         "start": all_chunks[i]["start"],
                         "end": all_chunks[i]["end"]} for i in part],
         )
-        logger.info("embedded + saved %d/%d", min(s + CHROMA_ADD_BATCH, len(todo)), len(todo))
+        logger.info(
+            "embedded + saved %d/%d",
+            min(s + settings.chroma_add_batch, len(todo)),
+            len(todo),
+        )
     return collection
 
 

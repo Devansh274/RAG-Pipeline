@@ -1,14 +1,13 @@
-import logging
 import sys
 
 from dotenv import load_dotenv
 load_dotenv()
 
-from logging_setup import setup_logging
-from validation import validate_config
-from pipeline import run
+from .logging_setup import get_logger, setup_logging
+from .validation import validate_config
+from .pipeline import run
 
-logger = logging.getLogger("main")
+logger = get_logger("main")
 
 
 def main():
@@ -19,7 +18,7 @@ def main():
             pass
 
     log_path = setup_logging()
-    logger.info("Log file: %s", log_path)
+    logger.info("Log file", log_file=str(log_path) if log_path else None)
     try:
         validate_config()
         run()

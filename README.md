@@ -55,7 +55,8 @@ flowchart TD
 
 ```
 .
-├── main.py             # entry point: loads .env and calls pipeline.run()
+├── app.py              # application entry point: runs the evaluation pipeline
+├── main.py             # configures logging, validates settings, and runs the pipeline
 ├── api.py              # FastAPI app: GET /search
 ├── pipeline.py         # run(): wires all steps together
 ├── config.py           # every tunable setting (edit this, nothing else)
@@ -218,9 +219,29 @@ The `file_path` values in the benchmark (for example `cuad/<contract>.txt`) must
 
 ---
 
+## Configuration overrides
+
+Settings are validated by the Pydantic `Settings` model in `config.py`. Values can be supplied
+through constructor arguments, environment variables, or `.env`, in that priority order; unset
+values use the built-in defaults. Environment variable names match setting names
+case-insensitively, for example:
+
+```env
+MAX_DOCUMENTS=20
+CHUNKING_SCHEME=fixed
+LOG_LEVEL=DEBUG
+```
+
+Complex settings such as `models` use JSON in environment variables or `.env`, for example
+`MODELS='[{"provider":"voyage","name":"voyage-4-large"}]'`. Application modules access values
+through the shared `settings` object (for example `settings.max_documents` and `settings.models`).
+
+---
+
 ## Configuring API keys
 
-Keys are read from **environment variables**. `main.py` calls `load_dotenv()`, so the simplest option is a `.env` file in the project folder.
+Provider keys are `SecretStr` settings loaded from environment variables or the project `.env`
+file. Environment variables take precedence over `.env` values.
 
 | Variable | Required when |
 |---|---|
@@ -263,8 +284,10 @@ A missing key raises a clear error naming the variable, only when that provider 
 Run from **inside the project folder**, because `data/` and `chroma_db/` are resolved relative to it.
 
 ```bash
-python main.py
+python app.py
 ```
+
+`main.py` remains available for direct invocation with `python main.py`.
 
 What you will see, in order:
 
@@ -283,13 +306,15 @@ What you will see, in order:
 
 ### Logging configuration
 
-Running `python main.py` initializes the logging system in `logging_setup.py`. The module
-configures one console handler and, unless disabled, one timestamped log file:
+Running `python app.py` initializes the logging system through `main.py` and `logging_setup.py`. The module
+uses `structlog` when available, with Rich terminal rendering for text logs and JSON rendering
+for machine-readable logs. It also configures standard-library loggers used throughout the
+project. Unless disabled, each run receives a timestamped log file:
 
 | Destination | Default level | Format |
 |---|---|---|
-| Console (`stdout`) | `INFO` | `LEVEL    message` |
-| `logs/run_YYYYMMDD_HHMMSS.log` | `DEBUG` | `timestamp | LEVEL | module | message` |
+| Console (`stdout`) | `INFO` | Rich text or JSON, according to `LOG_FORMAT` |
+| `logs/run_YYYYMMDD_HHMMSS.log` | `DEBUG` | JSON with timestamp, level, logger and event fields |
 
 Log files are created automatically under `LOG_DIR` and are UTF-8 encoded. Each run gets a
 new file, so repeated runs do not overwrite earlier logs. `main.py` prints the active log file
@@ -302,14 +327,19 @@ Configure logging behavior in `config.py`:
 | `LOG_LEVEL` | `"INFO"` | Minimum level written to the console: `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`. |
 | `LOG_TO_FILE` | `True` | `True` creates a run log; `False` keeps console-only output. |
 | `LOG_DIR` | `Path("logs")` | Folder for timestamped run logs. |
+| `LOG_FORMAT` | `"text"` | `"text"` for Rich terminal output or `"json"` for JSON console output. |
+| `SERVICE_NAME` | `"rag-pipeline"` | Shared service name included in every structured event. |
 
-The project uses Python's standard `logging` module. Modules emit messages through named
-loggers such as `main`, `pipeline`, `retrieval`, and `embeddings`. Tracebacks are retained in
-the run log for failures; interruptions and rerank failures are logged at warning level.
+Named loggers such as `main`, `pipeline`, `retrieval`, and `embeddings` emit structured events.
+Tracebacks are retained in the run log for failures; interruptions and rerank failures are logged
+at warning level. Shared context is bound through structlog context variables. API requests add
+`request_id`, HTTP method and path context and log status code and duration.
+
 Third-party HTTP, vector-store and provider libraries are set to `WARNING` to reduce noisy output.
+If `structlog` or Rich is not installed, the module falls back to standard-library text/file
+logging rather than failing startup.
 
-This setup is invoked by the evaluation entry point (`main.py`). It is not currently initialized
-by `api.py`; uvicorn/FastAPI's own logging remains in effect when using the retrieval API.
+This setup is invoked by `main.py` and by the FastAPI lifespan in `api.py`.
 
 ---
 
@@ -380,6 +410,8 @@ All settings are in `config.py`. Defaults shown are the values shipped in that f
 | `LOG_LEVEL` | `"INFO"` | Minimum console log level. |
 | `LOG_TO_FILE` | `True` | Enable or disable timestamped run log files. |
 | `LOG_DIR` | `Path("logs")` | Directory containing run log files. |
+| `LOG_FORMAT` | `"text"` | Console format: `"text"` (Rich when available) or `"json"`. Run logs are always JSON. |
+| `SERVICE_NAME` | `"rag-pipeline"` | Shared service name added to structured log events. |
 
 ---
 

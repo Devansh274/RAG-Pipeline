@@ -3,8 +3,13 @@ import re
 import logging
 logger = logging.getLogger(__name__)
 
-from config import RERANK_PROVIDER, RERANK_MODEL, RERANK_MAX_CHARS_PER_CHUNK
-from embeddings import (_call_with_backoff, _get_anthropic_client, _get_gemini_client, _get_voyage_client)
+from .config import settings
+from .embeddings import (
+    _call_with_backoff,
+    _get_anthropic_client,
+    _get_gemini_client,
+    _get_voyage_client,
+)
 
 def _parse_rerank_scores(raw_text, n_chunks):
     cleaned = raw_text.strip()
@@ -105,8 +110,13 @@ def _rerank_scores_voyage(query, chunks, model_name):
     return scores
 
 
-def llm_rerank(query, chunks, provider=RERANK_PROVIDER, model_name=RERANK_MODEL,
-                max_chars=RERANK_MAX_CHARS_PER_CHUNK):
+def llm_rerank(
+    query,
+    chunks,
+    provider=settings.rerank_provider,
+    model_name=settings.rerank_model,
+    max_chars=settings.rerank_max_chars_per_chunk,
+):
     if not chunks:
         return [], []
     if provider == "voyage":

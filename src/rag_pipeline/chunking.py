@@ -4,12 +4,7 @@ logger = logging.getLogger(__name__)
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from config import (
-    FIXED_CHUNK_SIZE,
-    FIXED_CHUNK_OVERLAP,
-    STRUCTURE_MAX_CHUNK_SIZE,
-    STRUCTURE_CHUNK_OVERLAP,
-)
+from .config import settings
 
 def _split_with_offsets(splitter, text):
     pieces = splitter.split_text(text)
@@ -30,7 +25,11 @@ def _split_with_offsets(splitter, text):
         search_from = start + 1  
     return chunks
 
-def fixed_chunk(text, chunk_size=FIXED_CHUNK_SIZE, overlap=FIXED_CHUNK_OVERLAP):
+def fixed_chunk(
+    text,
+    chunk_size=settings.fixed_chunk_size,
+    overlap=settings.fixed_chunk_overlap,
+):
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
         chunk_overlap=overlap,
@@ -119,7 +118,11 @@ def _structure_boundaries(text):
     # Tier 5: nothing structural found anywhere 
     return [0, len(text)], "none (fixed-size fallback)"
 
-def structure_chunk(text, max_size=STRUCTURE_MAX_CHUNK_SIZE, overlap=STRUCTURE_CHUNK_OVERLAP):
+def structure_chunk(
+    text,
+    max_size=settings.structure_max_chunk_size,
+    overlap=settings.structure_chunk_overlap,
+):
     boundaries, _method = _structure_boundaries(text)
     chunks = []
 

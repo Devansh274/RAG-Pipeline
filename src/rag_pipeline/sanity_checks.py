@@ -1,7 +1,7 @@
 import random
 import logging
 logger = logging.getLogger(__name__)
-from config import FIXED_CHUNK_OVERLAP, STRUCTURE_CHUNK_OVERLAP
+from .config import settings
 
 
 def spot_check_offsets(chunks_by_doc, documents, sample_size=200, seed=0, show=5):
@@ -30,7 +30,7 @@ def spot_check_offsets(chunks_by_doc, documents, sample_size=200, seed=0, show=5
 
 def check_chunk_overlaps(chunks_by_doc, show=5):
 
-    max_ov = max(FIXED_CHUNK_OVERLAP, STRUCTURE_CHUNK_OVERLAP)
+    max_ov = max(settings.fixed_chunk_overlap, settings.structure_chunk_overlap)
     bad = 0
     for fp, chunks in chunks_by_doc.items():
         for a, b in zip(chunks, chunks[1:]):

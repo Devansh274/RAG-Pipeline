@@ -1,4 +1,3 @@
-import os
 import re
 import time
 import logging
@@ -6,6 +5,8 @@ logger = logging.getLogger(__name__)
 
 import numpy as np
 from langchain_core.embeddings import Embeddings
+
+from .config import settings
 
 _voyage_client = None
 _cohere_client = None
@@ -17,9 +18,9 @@ def _get_voyage_client():
     global _voyage_client
     if _voyage_client is None:
         import voyageai
-        api_key = os.environ.get("VOYAGE_API_KEY")
+        api_key = settings.get_api_key("voyage")
         if not api_key:
-            raise RuntimeError("Set the VOYAGE_API_KEY environment variable.")
+            raise RuntimeError("Set the VOYAGE_API_KEY in .env or the environment.")
         _voyage_client = voyageai.Client(api_key=api_key)
     return _voyage_client
 
@@ -27,9 +28,9 @@ def _get_cohere_client():
     global _cohere_client
     if _cohere_client is None:
         import cohere
-        api_key = os.environ.get("COHERE_API_KEY")
+        api_key = settings.get_api_key("cohere")
         if not api_key:
-            raise RuntimeError("Set the COHERE_API_KEY environment variable.")
+            raise RuntimeError("Set the COHERE_API_KEY in .env or the environment.")
         _cohere_client = cohere.ClientV2(api_key=api_key)
     return _cohere_client
 
@@ -43,9 +44,9 @@ def _get_anthropic_client():
     global _anthropic_client
     if _anthropic_client is None:
         import anthropic
-        api_key = os.environ.get("ANTHROPIC_API_KEY")
+        api_key = settings.get_api_key("anthropic")
         if not api_key:
-            raise RuntimeError("Set the ANTHROPIC_API_KEY environment variable.")
+            raise RuntimeError("Set the ANTHROPIC_API_KEY in .env or the environment.")
         _anthropic_client = anthropic.Anthropic(api_key=api_key)
     return _anthropic_client
 
@@ -53,9 +54,9 @@ def _get_gemini_client():
     global _gemini_client
     if _gemini_client is None:
         from google import genai
-        api_key = os.environ.get("GEMINI_API_KEY")
+        api_key = settings.get_api_key("gemini")
         if not api_key:
-            raise RuntimeError("Set the GEMINI_API_KEY environment variable.")
+            raise RuntimeError("Set the GEMINI_API_KEY in .env or the environment.")
         _gemini_client = genai.Client(api_key=api_key)
     return _gemini_client
 
